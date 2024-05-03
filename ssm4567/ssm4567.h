@@ -85,6 +85,7 @@ typedef struct _SSM4567_CONTEXT
 	PVOID CSAudioAPICallbackObj;
 
 	BOOL CSAudioManaged;
+	BOOLEAN CSAudioRequestsOn;
 
 } SSM4567_CONTEXT, *PSSM4567_CONTEXT;
 

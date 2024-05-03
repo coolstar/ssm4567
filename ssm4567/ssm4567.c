@@ -358,10 +358,16 @@ CsAudioCallbackFunction(
 	}
 
 	if (localArg.endpointRequest == CSAudioEndpointStop) {
-		StopCodec(pDevice);
+		if (pDevice->CSAudioRequestsOn) {
+			WdfDeviceResumeIdle(pDevice->FxDevice);
+			pDevice->CSAudioRequestsOn = FALSE;
+		}
 	}
 	if (localArg.endpointRequest == CSAudioEndpointStart) {
-		StartCodec(pDevice);
+		if (!pDevice->CSAudioRequestsOn) {
+			WdfDeviceStopIdle(pDevice->FxDevice, TRUE);
+			pDevice->CSAudioRequestsOn = TRUE;
+		}
 	}
 }
 
@@ -581,9 +587,7 @@ Status
 	PSSM4567_CONTEXT pDevice = GetDeviceContext(FxDevice);
 	NTSTATUS status = STATUS_SUCCESS;
 
-	if (!pDevice->CSAudioManaged) {
-		status = StartCodec(pDevice);
-	}
+	status = StartCodec(pDevice);
 
 	return status;
 }
@@ -712,7 +716,7 @@ Ssm4567EvtDeviceAdd(
 
 	WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchManual);
 
-	queueConfig.PowerManaged = WdfFalse;
+	queueConfig.PowerManaged = WdfTrue;
 
 	status = WdfIoQueueCreate(device,
 		&queueConfig,
@@ -727,6 +731,15 @@ Ssm4567EvtDeviceAdd(
 
 		return status;
 	}
+
+	WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS IdleSettings;
+
+	WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&IdleSettings, IdleCannotWakeFromS0);
+	IdleSettings.IdleTimeoutType = SystemManagedIdleTimeoutWithHint;
+	IdleSettings.IdleTimeout = 1000;
+	IdleSettings.Enabled = WdfTrue;
+
+	WdfDeviceAssignS0IdleSettings(devContext->FxDevice, &IdleSettings);
 
 	return status;
 }
