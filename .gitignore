@@ -332,3 +332,26 @@ ASALocalRun/
 
 # Local History for Visual Studio
 .localhistory/
+
+# Public source snapshot: never commit signing material, binaries or private captures.
+artifacts/
+build-logs/
+target-feedback/
+__pycache__/
+*.pyc
+*.pfx
+*.p12
+*.pvk
+*.key
+*.pem
+*.cer
+*.crt
+*.sys
+*.cat
+*.binlog
+*.iso
+*.bin
+*.zip
+.uu-*
+*password*
+*PrivateSigning*
