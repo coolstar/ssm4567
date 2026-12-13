@@ -12,12 +12,10 @@
 #pragma warning(default:4214)
 #include <wdf.h>
 
-#include <portcls.h>
-
 #include <acpiioct.h>
 #include <ntstrsafe.h>
 
-#include <stdint.h>
+#include "stdint.h"
 
 #include "spb.h"
 
@@ -51,26 +49,30 @@ typedef enum {
 } CSAudioEndpointRequest;
 
 typedef struct CSAUDIOFORMATOVERRIDE {
-	UINT16 channels;
-	UINT16 frequency;
-	UINT16 bitsPerSample;
-	UINT16 validBitsPerSample;
-	BOOL force32BitOutputContainer;
+	USHORT channels;
+	USHORT frequency;
+	USHORT bitsPerSample;
+	USHORT validBitsPerSample;
+	LONG force32BitOutputContainer;
 } CsAudioFormatOverride;
 
 typedef struct CSAUDIOARG {
-	UINT32 argSz;
+	ULONG argSz;
 	CSAudioEndpointType endpointType;
 	CSAudioEndpointRequest endpointRequest;
-	union {
-		CsAudioFormatOverride formatOverride;
-	};
+	// Single-member union removed without changing the external callback ABI.
+	CsAudioFormatOverride formatOverride;
 } CsAudioArg, * PCsAudioArg;
+
+C_ASSERT(sizeof(CsAudioFormatOverride) == 12);
+C_ASSERT(sizeof(CsAudioArg) == 24);
+C_ASSERT(FIELD_OFFSET(CsAudioArg, formatOverride) == 12);
 
 typedef struct _SSM4567_CONTEXT
 {
 
 	WDFDEVICE FxDevice;
+	ULONG DiagnosticSlot;
 
 	WDFQUEUE ReportQueue;
 
@@ -84,8 +86,23 @@ typedef struct _SSM4567_CONTEXT
 	PCALLBACK_OBJECT CSAudioAPICallback;
 	PVOID CSAudioAPICallbackObj;
 
-	BOOL CSAudioManaged;
+	BOOLEAN CSAudioManaged;
 	BOOLEAN CSAudioRequestsOn;
+	WDFSPINLOCK CSAudioLock;
+	WDFWORKITEM RuntimeWorkItem;
+	ULONG CallbackCount;
+	ULONG DspRegisterCount;
+	ULONG SpeakerStartCount;
+	ULONG SpeakerStopCount;
+	ULONG OtherCallbackCount;
+	ULONG LastEndpoint;
+	ULONG LastRequest;
+	ULONG LastArgSize;
+	ULONG LastCallbackIrql;
+	NTSTATUS LastIdleStatus;
+	ULONG D0EntryCount;
+	ULONG D0ExitCount;
+	NTSTATUS LastCodecStatus;
 
 } SSM4567_CONTEXT, *PSSM4567_CONTEXT;
 
@@ -104,6 +121,7 @@ EVT_WDF_DRIVER_DEVICE_ADD Ssm4567EvtDeviceAdd;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS Ssm4567EvtWdmPreprocessMnQueryId;
 
 EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL Ssm4567EvtInternalDeviceControl;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL Ssm4567EvtDiagnosticControl;
 
 //
 // Helper macros
@@ -117,18 +135,14 @@ EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL Ssm4567EvtInternalDeviceControl;
 #define DBG_PNP   2
 #define DBG_IOCTL 4
 
-#if 0
-#define Ssm4567Print(dbglevel, dbgcatagory, fmt, ...) {          \
-    if (Ssm4567DebugLevel >= dbglevel &&                         \
-        (Ssm4567DebugCatagories && dbgcatagory))                 \
-	    {                                                           \
-        DbgPrint(DRIVERNAME);                                   \
-        DbgPrint(fmt, __VA_ARGS__);                             \
-	    }                                                           \
-}
-#else
-#define Ssm4567Print(dbglevel, fmt, ...) {                       \
-}
-#endif
+// Error-only default; no per-register or high-volume playback logging.
+#define Ssm4567Print(dbglevel, dbgcategory, ...) do {            \
+    if ((dbglevel) == DEBUG_LEVEL_ERROR &&                      \
+        Ssm4567DebugLevel >= (dbglevel) &&                       \
+        (Ssm4567DebugCatagories & (dbgcategory))) {              \
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,      \
+            DRIVERNAME __VA_ARGS__);                          \
+    }                                                          \
+} while (0)
 
 #endif

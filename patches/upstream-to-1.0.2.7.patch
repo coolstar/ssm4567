@@ -1,0 +1,1467 @@
+--- a/.gitignore
++++ b/.gitignore
+@@ -332,3 +332,26 @@
+ 
+ # Local History for Visual Studio
+ .localhistory/
++
++# Public source snapshot: never commit signing material, binaries or private captures.
++artifacts/
++build-logs/
++target-feedback/
++__pycache__/
++*.pyc
++*.pfx
++*.p12
++*.pvk
++*.key
++*.pem
++*.cer
++*.crt
++*.sys
++*.cat
++*.binlog
++*.iso
++*.bin
++*.zip
++.uu-*
++*password*
++*PrivateSigning*
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,41 @@
+-# ssm4567
+-SSM4567 Amplifier Driver
++# SSM4567 for HP Chromebook 13 G1 / Chell
+ 
+-Requires CoolStar Audio
++基于 [coolstar/ssm4567](https://github.com/coolstar/ssm4567) 的 Windows KMDF 功放驱动修改版，当前版本 **1.0.2.7**。
+ 
+-Tested on HP Chromebook 13. Should work for several Skylake chromebooks.
+\ No newline at end of file
++支持 Chell 的双 Analog Devices SSM4567（`ACPI\INT343B`），需要兼容的 CoolStar Audio 主驱动。此项目只负责功放，不替换 AVS/DSP、NAU8825 或音频总线驱动。
++
++已在 HP Chromebook 13 G1、Windows 10 19045 x64 上确认内置扬声器出声；完整兼容性与电源回归尚未完成。
++
++## 主要修改
++
++- 支持 ACPI UID 的 4/8 字节整数，保留长度与 UID 0/1 校验。
++- 使用 SPB 原子序列读取寄存器，检查超时与短传输。
++- 改善资源清理、电源错误处理及 callback idle 引用管理。
++- 提供有界诊断和仅管理员可访问的只读接口。
++
++## 构建
++
++在配置好微软 MSVC、匹配 SDK/WDK 的 x64 开发环境中运行：
++
++```powershell
++.\scripts\build.ps1
++```
++
++目标：**Windows 10 x64 / KMDF 1.31 / Release**。构建脚本不安装或签名驱动；输出位于 `artifacts/unsigned-package/`。
++
++源码包不含驱动二进制或签名证书。自行构建不等于普通 Windows x64 模式可加载，安装前必须完成包验证并采用合法签名方案。
++
++## 文档
++
++- [构建说明](docs/BUILDING.md)
++- [安装与回滚](docs/INSTALLATION.md)
++- [修改记录](docs/CHANGELOG.md)
++- [诊断接口](docs/DIAGNOSTICS.md)
++- [测试](docs/TESTING.md)
++- [上传 GitHub / Fork](docs/GITHUB_UPLOAD.md)
++
++## 来源与许可
++
++上游基线：`8bb6d0e6145468d9f5aaea0135a1cf40ff9898d9`，见 [UPSTREAM.md](UPSTREAM.md)。本项目不是原作者正式发行版。
++
++保留原 [LICENSE.txt](LICENSE.txt) 中的 Apache-2.0 / MS-PL 声明，以及 [Apache-2.0 全文](licenses/Apache-2.0.txt)。修改与署名说明见 [NOTICE.md](NOTICE.md)。
+--- /dev/null
++++ b/ssm4567/diagnostics.c
+@@ -0,0 +1,152 @@
++// 1.0.2.3: fixed service fallback works before a WDFDEVICE exists.
++#include "ssm4567.h"
++#include "diagnostics.h"
++#include <devpkey.h>
++
++static volatile LONG NextSlot;
++ULONG AllocateDiagnosticSlot(VOID) { return (ULONG)InterlockedIncrement(&NextSlot); }
++
++static NTSTATUS WriteServiceValue(ULONG Slot, PCWSTR ValueName, ULONG Type, PVOID Data, ULONG Length)
++{
++    HANDLE key = NULL, parent = NULL;
++    UNICODE_STRING path, name;
++    OBJECT_ATTRIBUTES attributes;
++    WCHAR buffer[160];
++    NTSTATUS status;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Slot > 16) return STATUS_INVALID_DEVICE_STATE;
++    RtlInitUnicodeString(&path,L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\ssm4567\\Parameters\\ChellAudioDiagnostics");
++    InitializeObjectAttributes(&attributes,&path,OBJ_CASE_INSENSITIVE|OBJ_KERNEL_HANDLE,NULL,NULL);
++    status=ZwCreateKey(&parent,KEY_CREATE_SUB_KEY,&attributes,0,NULL,REG_OPTION_NON_VOLATILE,NULL);
++    if(!NT_SUCCESS(status))return status;
++    status = RtlStringCchPrintfW(buffer, RTL_NUMBER_OF(buffer), L"Slot%lu", Slot);
++    if (!NT_SUCCESS(status)) {ZwClose(parent);return status;}
++    RtlInitUnicodeString(&path, buffer);
++    InitializeObjectAttributes(&attributes, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, parent, NULL);
++    status = ZwCreateKey(&key, KEY_SET_VALUE, &attributes, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
++    ZwClose(parent);
++    if (!NT_SUCCESS(status)) return status;
++    RtlInitUnicodeString(&name, ValueName);
++    status = ZwSetValueKey(key, &name, 0, Type, Data, Length);
++    ZwClose(key);
++    return status;
++}
++
++static VOID SaveWriterResult(ULONG Slot, ULONG Operation, NTSTATUS Status)
++{
++    ULONG record[3] = {SSM4567_DIAG_BUILD, Operation, (ULONG)Status};
++    (void)WriteServiceValue(Slot, L"WriterResultV1", REG_BINARY, record, sizeof(record));
++}
++
++VOID SaveEarlyDiagnostic(ULONG Slot, ULONG Phase, NTSTATUS Status)
++{
++    LARGE_INTEGER now;
++    ULONG record[7];
++    NTSTATUS result;
++    KeQuerySystemTime(&now);
++    record[0]=SSM4567_DIAG_BUILD; record[1]=Phase; record[2]=(ULONG)Status;
++    record[3]=Slot; record[4]=(ULONG)KeGetCurrentIrql(); record[5]=now.LowPart; record[6]=(ULONG)now.HighPart;
++    result = WriteServiceValue(Slot, L"EarlyPhaseV1", REG_BINARY, record, sizeof(record));
++    if (!NT_SUCCESS(result)) DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
++        "ssm4567: fallback failed 0x%x phase %lu original 0x%x\n",result,Phase,Status);
++}
++
++VOID SaveDeviceIdentity(WDFDEVICE Device)
++{
++    WCHAR id[256] = {0};
++    ULONG length=0;
++    DEVPROPTYPE type=0;
++    WDF_DEVICE_PROPERTY_DATA property;
++    NTSTATUS status;
++    ULONG slot=GetDeviceContext(Device)->DiagnosticSlot;
++    WDF_DEVICE_PROPERTY_DATA_INIT(&property, &DEVPKEY_Device_InstanceId);
++    status=WdfDeviceQueryPropertyEx(Device,&property,sizeof(id),id,&length,&type);
++    if (NT_SUCCESS(status) && type==DEVPROP_TYPE_STRING && length>=sizeof(WCHAR) && length<=sizeof(id)) {
++        (void)WriteServiceValue(slot,L"DeviceInstanceId",REG_SZ,id,length);
++    }
++    SaveWriterResult(slot,10,status);
++}
++
++static NTSTATUS OpenDiagnosticKey(WDFDEVICE Device, WDFKEY* Key)
++{
++    WDFKEY hardwareKey=NULL;
++    WDF_OBJECT_ATTRIBUTES attributes;
++    UNICODE_STRING name;
++    NTSTATUS status;
++    ULONG slot=GetDeviceContext(Device)->DiagnosticSlot;
++    *Key=NULL;
++    if(KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
++    WDF_OBJECT_ATTRIBUTES_INIT(&attributes); attributes.ParentObject=Device;
++    // WdfDeviceOpenRegistryKey disallows caller-specified parent assignment.
++    status=WdfDeviceOpenRegistryKey(Device,PLUGPLAY_REGKEY_DEVICE,KEY_CREATE_SUB_KEY,WDF_NO_OBJECT_ATTRIBUTES,&hardwareKey);
++    if(!NT_SUCCESS(status)){SaveWriterResult(slot,1,status);return status;}
++    RtlInitUnicodeString(&name,L"ChellAudioDiagnostics");
++    status=WdfRegistryCreateKey(hardwareKey,&name,KEY_SET_VALUE,REG_OPTION_NON_VOLATILE,NULL,&attributes,Key);
++    WdfRegistryClose(hardwareKey);
++    if(!NT_SUCCESS(status))SaveWriterResult(slot,2,status);
++    return status;
++}
++
++VOID SaveUidDiagnostic(WDFDEVICE Device, PSSM4567_UID_DIAGNOSTIC Diagnostic)
++{
++    WDFKEY key=NULL;
++    UNICODE_STRING name;
++    ULONG slot=GetDeviceContext(Device)->DiagnosticSlot;
++    NTSTATUS status=WriteServiceValue(slot,L"UidSnapshotV1",REG_BINARY,Diagnostic,sizeof(*Diagnostic));
++    SaveWriterResult(slot,4,status);
++    status=OpenDiagnosticKey(Device,&key);
++    if(!NT_SUCCESS(status))return;
++    RtlInitUnicodeString(&name,L"UidSnapshotV1");
++    status=WdfRegistryAssignValue(key,&name,REG_BINARY,sizeof(*Diagnostic),Diagnostic);
++    WdfRegistryClose(key); SaveWriterResult(slot,3,status);
++}
++
++VOID SaveDevicePhase(WDFDEVICE Device, ULONG Phase, NTSTATUS Status, INT32 Uid)
++{
++    WDFKEY key=NULL;
++    UNICODE_STRING name;
++    LARGE_INTEGER now;
++    ULONG record[7];
++    ULONG slot=GetDeviceContext(Device)->DiagnosticSlot;
++    NTSTATUS result;
++    KeQuerySystemTime(&now);
++    record[0]=SSM4567_DIAG_BUILD;record[1]=Phase;record[2]=(ULONG)Status;record[3]=(ULONG)Uid;
++    record[4]=(ULONG)KeGetCurrentIrql();record[5]=now.LowPart;record[6]=(ULONG)now.HighPart;
++    SaveEarlyDiagnostic(slot,100+Phase,Status);
++    result=WriteServiceValue(slot,L"DevicePhaseV1",REG_BINARY,record,sizeof(record));
++    SaveWriterResult(slot,4,result);
++    result=OpenDiagnosticKey(Device,&key);
++    if(!NT_SUCCESS(result))return;
++    RtlInitUnicodeString(&name,L"DevicePhaseV1");
++    result=WdfRegistryAssignValue(key,&name,REG_BINARY,sizeof(record),record);
++    WdfRegistryClose(key);SaveWriterResult(slot,3,result);
++}
++
++VOID SaveRuntimeDiagnostic(WDFDEVICE Device)
++{
++    PSSM4567_CONTEXT p=GetDeviceContext(Device);
++    ULONG r[20]; LARGE_INTEGER now;
++    KeQuerySystemTime(&now);
++    WdfSpinLockAcquire(p->CSAudioLock);
++    r[0]=SSM4567_DIAG_BUILD;r[1]=p->CallbackCount;r[2]=p->DspRegisterCount;
++    r[3]=p->SpeakerStartCount;r[4]=p->SpeakerStopCount;r[5]=p->OtherCallbackCount;
++    r[6]=p->LastEndpoint;r[7]=p->LastRequest;r[8]=p->LastArgSize;r[9]=p->LastCallbackIrql;
++    r[10]=(ULONG)p->LastIdleStatus;r[11]=p->CSAudioRequestsOn;r[12]=p->CSAudioManaged;
++    r[13]=p->D0EntryCount;r[14]=p->D0ExitCount;r[15]=p->DevicePoweredOn;
++    r[16]=(ULONG)p->LastCodecStatus;r[17]=(ULONG)p->UID;r[18]=now.LowPart;r[19]=(ULONG)now.HighPart;
++    WdfSpinLockRelease(p->CSAudioLock);
++    (void)WriteServiceValue(p->DiagnosticSlot,L"RuntimeV1",REG_BINARY,r,sizeof(r));
++}
++
++VOID RuntimeDiagnosticWorkItem(WDFWORKITEM WorkItem)
++{
++    SaveRuntimeDiagnostic((WDFDEVICE)WdfWorkItemGetParentObject(WorkItem));
++}
++
++VOID SaveRegisterDiagnostic(WDFDEVICE Device, ULONG Phase, ULONG Mask, const UCHAR* Values, NTSTATUS Status)
++{
++    ULONG r[10];ULONG i;LARGE_INTEGER now;
++    KeQuerySystemTime(&now);
++    r[0]=SSM4567_DIAG_BUILD;r[1]=Phase;r[2]=Mask;r[3]=(ULONG)Status;
++    for(i=0;i<4;i++)r[4+i]=Values[i];r[8]=now.LowPart;r[9]=(ULONG)now.HighPart;
++    (void)WriteServiceValue(GetDeviceContext(Device)->DiagnosticSlot,L"RegisterV1",REG_BINARY,r,sizeof(r));
++}
+--- /dev/null
++++ b/ssm4567/diagnostics.h
+@@ -0,0 +1,47 @@
++// Local 1.0.2.2 diagnostic build. No pointers or unrelated memory are persisted.
++#ifndef SSM4567_DIAGNOSTICS_H
++#define SSM4567_DIAGNOSTICS_H
++
++#define SSM4567_DIAG_BUILD 0x01000207UL
++#define SSM4567_UID_RAW_CAPACITY 44UL
++
++typedef struct _SSM4567_UID_DIAGNOSTIC {
++    ULONG Schema;
++    ULONG Build;
++    ULONG Stage;
++    ULONG FinalStatus;
++    ULONG IoctlStatus;
++    ULONG BytesReturnedLow;
++    ULONG BytesReturnedHigh;
++    ULONG BufferCapacity;
++    ULONG ValidFields; // bit0 header, bit1 argument header, bit2 ULONG integer
++    ULONG Signature;
++    ULONG OutputLength;
++    ULONG Count;
++    ULONG ArgumentType;
++    ULONG DataLength;
++    ULONG IntegerValue;
++    ULONG AcceptedUid; // 0xffffffff unless validation succeeded
++    ULONG RawLength;
++    ULONG Irql;
++    ULONG SystemTimeLow;
++    ULONG SystemTimeHigh;
++    UCHAR Raw[SSM4567_UID_RAW_CAPACITY];
++} SSM4567_UID_DIAGNOSTIC, *PSSM4567_UID_DIAGNOSTIC;
++
++C_ASSERT(sizeof(SSM4567_UID_DIAGNOSTIC) == 124);
++
++_IRQL_requires_(PASSIVE_LEVEL)
++VOID SaveUidDiagnostic(WDFDEVICE Device, PSSM4567_UID_DIAGNOSTIC Diagnostic);
++
++_IRQL_requires_(PASSIVE_LEVEL)
++VOID SaveDevicePhase(WDFDEVICE Device, ULONG Phase, NTSTATUS Status, INT32 Uid);
++
++ULONG AllocateDiagnosticSlot(VOID);
++VOID SaveEarlyDiagnostic(ULONG Slot, ULONG Phase, NTSTATUS Status);
++VOID SaveDeviceIdentity(WDFDEVICE Device);
++VOID SaveRuntimeDiagnostic(WDFDEVICE Device);
++VOID SaveRegisterDiagnostic(WDFDEVICE Device, ULONG Phase, ULONG Mask, const UCHAR* Values, NTSTATUS Status);
++EVT_WDF_WORKITEM RuntimeDiagnosticWorkItem;
++
++#endif
+--- a/ssm4567/spb.c
++++ b/ssm4567/spb.c
+@@ -18,12 +18,15 @@
+ 
+ --*/
+ 
++// Locally modified 2026-12-12: bounded I/O, short-transfer errors and cleanup.
++// Test build only; no changes to the amplifier's default gain or format.
+ #include "ssm4567.h"
+ #include "spb.h"
+ #include <reshub.h>
++#include <spb.h>
+ 
+ static ULONG Ssm4567DebugLevel = 100;
+-static ULONG Ssm4567DebugCatagories = DBG_INIT || DBG_PNP || DBG_IOCTL;
++static ULONG Ssm4567DebugCatagories = DBG_INIT | DBG_PNP | DBG_IOCTL;
+ 
+ NTSTATUS
+ SpbDoWriteDataSynchronously(
+@@ -56,6 +59,8 @@
+ 	WDFMEMORY memory;
+ 	WDF_MEMORY_DESCRIPTOR memoryDescriptor;
+ 	NTSTATUS status;
++	ULONG_PTR bytesWritten = 0;
++	WDF_REQUEST_SEND_OPTIONS options;
+ 
+ 	length = Length;
+ 	memory = NULL;
+@@ -64,7 +69,7 @@
+ 	{
+ 		status = WdfMemoryCreate(
+ 			WDF_NO_OBJECT_ATTRIBUTES,
+-			NonPagedPool,
++			NonPagedPoolNx,
+ 			SSM4567_POOL_TAG,
+ 			length,
+ 			&memory,
+@@ -97,13 +102,18 @@
+ 
+ 	RtlCopyMemory(buffer, Data, length);
+ 
++	WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
++	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options, WDF_REL_TIMEOUT_IN_SEC(2));
+ 	status = WdfIoTargetSendWriteSynchronously(
+ 		SpbContext->SpbIoTarget,
+ 		NULL,
+ 		&memoryDescriptor,
+ 		NULL,
+-		NULL,
+-		NULL);
++		&options,
++		&bytesWritten);
++	if (NT_SUCCESS(status) && bytesWritten != length) {
++		status = STATUS_DEVICE_DATA_ERROR;
++	}
+ 
+ 	if (!NT_SUCCESS(status))
+ 	{
+@@ -192,6 +202,26 @@
+ 	WDF_MEMORY_DESCRIPTOR memoryDescriptor;
+ 	NTSTATUS status;
+ 	ULONG_PTR bytesRead;
++	WDF_REQUEST_SEND_OPTIONS options;
++	// All current register reads are one address byte + one data byte.
++	if(SendLength==1 && Length==1){
++		SPB_TRANSFER_LIST_AND_ENTRIES(2) sequence;
++		WDF_MEMORY_DESCRIPTOR descriptor;
++		UCHAR result=0;
++		ULONG_PTR transferred=0;
++		SPB_TRANSFER_LIST_INIT(&sequence.List,2);
++		sequence.List.Transfers[0]=SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(SpbTransferDirectionToDevice,0,SendData,1);
++		sequence.List.Transfers[1]=SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(SpbTransferDirectionFromDevice,0,&result,1);
++		WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor,&sequence,sizeof(sequence));
++		WDF_REQUEST_SEND_OPTIONS_INIT(&options,WDF_REQUEST_SEND_OPTION_TIMEOUT);
++		WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options,WDF_REL_TIMEOUT_IN_SEC(2));
++		WdfWaitLockAcquire(SpbContext->SpbLock,NULL);
++		status=WdfIoTargetSendIoctlSynchronously(SpbContext->SpbIoTarget,NULL,IOCTL_SPB_EXECUTE_SEQUENCE,&descriptor,NULL,&options,&transferred);
++		WdfWaitLockRelease(SpbContext->SpbLock);
++		if(NT_SUCCESS(status) && transferred!=2)return STATUS_DEVICE_DATA_ERROR;
++		if(NT_SUCCESS(status))RtlCopyMemory(Data,&result,1);
++		return status;
++	}
+ 
+ 	WdfWaitLockAcquire(SpbContext->SpbLock, NULL);
+ 
+@@ -221,7 +251,7 @@
+ 	{
+ 		status = WdfMemoryCreate(
+ 			WDF_NO_OBJECT_ATTRIBUTES,
+-			NonPagedPool,
++			NonPagedPoolNx,
+ 			SSM4567_POOL_TAG,
+ 			Length,
+ 			&memory,
+@@ -253,16 +283,20 @@
+ 	}
+ 
+ 
++	WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
++	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options, WDF_REL_TIMEOUT_IN_SEC(2));
+ 	status = WdfIoTargetSendReadSynchronously(
+ 		SpbContext->SpbIoTarget,
+ 		NULL,
+ 		&memoryDescriptor,
+ 		NULL,
+-		NULL,
++		&options,
+ 		&bytesRead);
+-
+-	if (!NT_SUCCESS(status) ||
+-		bytesRead != Length)
++	if (NT_SUCCESS(status) && bytesRead != Length) {
++		status = STATUS_DEVICE_DATA_ERROR;
++	}
++
++	if (!NT_SUCCESS(status))
+ 	{
+ 		Ssm4567Print(
+ 			DEBUG_LEVEL_ERROR,
+@@ -313,24 +347,27 @@
+ --*/
+ {
+ 	UNREFERENCED_PARAMETER(FxDevice);
+-	UNREFERENCED_PARAMETER(SpbContext);
+-
+-	//
+-	// Free any SPB_CONTEXT allocations here
+-	//
++	// Called after D0 I/O is quiesced, or after partial initialization.
++	// Delete the target as well as its buffers; null handles for repeat release.
++	if (SpbContext->SpbIoTarget != NULL)
++	{
++		WdfObjectDelete(SpbContext->SpbIoTarget);
++		SpbContext->SpbIoTarget = NULL;
++	}
+ 	if (SpbContext->SpbLock != NULL)
+ 	{
+ 		WdfObjectDelete(SpbContext->SpbLock);
+-	}
+-
++		SpbContext->SpbLock = NULL;
++	}
+ 	if (SpbContext->ReadMemory != NULL)
+ 	{
+ 		WdfObjectDelete(SpbContext->ReadMemory);
+-	}
+-
++		SpbContext->ReadMemory = NULL;
++	}
+ 	if (SpbContext->WriteMemory != NULL)
+ 	{
+ 		WdfObjectDelete(SpbContext->WriteMemory);
++		SpbContext->WriteMemory = NULL;
+ 	}
+ }
+ 
+@@ -380,7 +417,6 @@
+ 			"Error creating IoTarget object - %!STATUS!",
+ 			status);
+ 
+-		WdfObjectDelete(SpbContext->SpbIoTarget);
+ 		goto exit;
+ 	}
+ 
+@@ -430,8 +466,8 @@
+ 	// Spb transaction sizes to avoid pool fragmentation in most cases
+ 	//
+ 	status = WdfMemoryCreate(
+-		WDF_NO_OBJECT_ATTRIBUTES,
+-		NonPagedPool,
++		&objectAttributes,
++		NonPagedPoolNx,
+ 		SSM4567_POOL_TAG,
+ 		DEFAULT_SPB_BUFFER_SIZE,
+ 		&SpbContext->WriteMemory,
+@@ -448,8 +484,8 @@
+ 	}
+ 
+ 	status = WdfMemoryCreate(
+-		WDF_NO_OBJECT_ATTRIBUTES,
+-		NonPagedPool,
++		&objectAttributes,
++		NonPagedPoolNx,
+ 		SSM4567_POOL_TAG,
+ 		DEFAULT_SPB_BUFFER_SIZE,
+ 		&SpbContext->ReadMemory,
+@@ -469,7 +505,7 @@
+ 	// Allocate a waitlock to guard access to the default buffers
+ 	//
+ 	status = WdfWaitLockCreate(
+-		WDF_NO_OBJECT_ATTRIBUTES,
++		&objectAttributes,
+ 		&SpbContext->SpbLock);
+ 
+ 	if (!NT_SUCCESS(status))
+--- a/ssm4567/ssm4567.c
++++ b/ssm4567/ssm4567.c
+@@ -1,10 +1,15 @@
++// Local 1.0.2.2: add bounded ACPI UID diagnostics; keep 1.0.2.1 validation.
++// This build diagnoses Code 10; it does not claim to fix the observed failure.
+ #include "ssm4567.h"
+ #include "registers.h"
++#include "diagnostics.h"
+ 
+ #define bool int
++DEFINE_GUID(GUID_CHELL_SSM_DIAGNOSTIC,0x6f61d18a,0x738f,0x4d60,0xa5,0x9e,0x9a,0x61,0x61,0x57,0x48,0x01);
++#define IOCTL_CHELL_READ_STATE CTL_CODE(FILE_DEVICE_UNKNOWN,0x801,METHOD_BUFFERED,FILE_READ_ACCESS)
+ 
+ static ULONG Ssm4567DebugLevel = 100;
+-static ULONG Ssm4567DebugCatagories = DBG_INIT || DBG_PNP || DBG_IOCTL;
++static ULONG Ssm4567DebugCatagories = DBG_INIT | DBG_PNP | DBG_IOCTL;
+ 
+ NTSTATUS
+ DriverEntry(
+@@ -19,6 +24,7 @@
+ 	Ssm4567Print(DEBUG_LEVEL_INFO, DBG_INIT,
+ 		"Driver Entry\n");
+ 
++	SaveEarlyDiagnostic(0,1,STATUS_PENDING);
+ 	WDF_DRIVER_CONFIG_INIT(&config, Ssm4567EvtDeviceAdd);
+ 
+ 	WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+@@ -34,6 +40,7 @@
+ 		WDF_NO_HANDLE
+ 	);
+ 
++	SaveEarlyDiagnostic(0,2,status);
+ 	if (!NT_SUCCESS(status))
+ 	{
+ 		Ssm4567Print(DEBUG_LEVEL_ERROR, DBG_INIT,
+@@ -104,90 +111,176 @@
+ 	return status;
+ }
+ 
++// Pure parser shared with the mock tests. Preserve the previous strict policy.
++NTSTATUS
++ParseDeviceUID(
++	PACPI_EVAL_OUTPUT_BUFFER Output,
++	size_t Capacity,
++	ULONG_PTR BytesReturned,
++	PINT32 Uid,
++	PSSM4567_UID_DIAGNOSTIC Diagnostic
++)
++{
++	size_t validBytes = (size_t)min(BytesReturned, Capacity);
++	size_t argumentOffset = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
++	size_t integerEnd = argumentOffset + ACPI_METHOD_ARGUMENT_LENGTH(sizeof(ULONG));
++	PACPI_METHOD_ARGUMENT argument;
++	ULONGLONG integerValue=0;
++	size_t dataEnd;
++
++	Diagnostic->RawLength = (ULONG)min(validBytes, sizeof(Diagnostic->Raw));
++	if (Diagnostic->RawLength != 0) {
++		RtlCopyMemory(Diagnostic->Raw, Output, Diagnostic->RawLength);
++	}
++	if (validBytes >= argumentOffset) {
++		Diagnostic->ValidFields |= 1;
++		Diagnostic->Signature = Output->Signature;
++		Diagnostic->OutputLength = Output->Length;
++		Diagnostic->Count = Output->Count;
++	}
++	if (validBytes >= argumentOffset + FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data)) {
++		Diagnostic->ValidFields |= 2;
++		Diagnostic->ArgumentType = Output->Argument[0].Type;
++		Diagnostic->DataLength = Output->Argument[0].DataLength;
++	}
++	if (validBytes >= integerEnd) {
++		Diagnostic->ValidFields |= 4;
++		Diagnostic->IntegerValue = Output->Argument[0].Argument;
++	}
++
++	if (BytesReturned < argumentOffset) {
++		Diagnostic->Stage = 30;
++		return STATUS_ACPI_INVALID_DATA;
++	}
++	if (BytesReturned > Capacity) {
++		Diagnostic->Stage = 31;
++		return STATUS_ACPI_INVALID_DATA;
++	}
++	if (Output->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE) {
++		Diagnostic->Stage = 32;
++		return STATUS_ACPI_INVALID_DATA;
++	}
++	if (Output->Length > BytesReturned) {
++		Diagnostic->Stage = 33;
++		return STATUS_ACPI_INVALID_DATA;
++	}
++	if (Output->Length < integerEnd) {
++		Diagnostic->Stage = 34;
++		return STATUS_ACPI_INVALID_DATA;
++	}
++	if (Output->Count != 1) {
++		Diagnostic->Stage = 35;
++		return STATUS_ACPI_INVALID_DATA;
++	}
++	argument = &Output->Argument[0];
++	if (argument->Type != ACPI_METHOD_ARGUMENT_INTEGER) {
++		Diagnostic->Stage = 36;
++		return STATUS_ACPI_INVALID_DATA;
++	}
++	if (argument->DataLength != sizeof(ULONG) && argument->DataLength != sizeof(ULONGLONG)) {
++		Diagnostic->Stage = 37;
++		return STATUS_ACPI_INVALID_DATA;
++	}
++	dataEnd=argumentOffset+FIELD_OFFSET(ACPI_METHOD_ARGUMENT,Data)+argument->DataLength;
++	if(dataEnd>BytesReturned || dataEnd>Capacity || dataEnd>Output->Length){
++		Diagnostic->Stage=39;
++		return STATUS_ACPI_INVALID_DATA;
++	}
++	// Real Chell evidence: integer DataLength=8, full 24-byte response.
++	// Copy bounded bytes to avoid alignment assumptions and check all 64 bits.
++	RtlCopyMemory(&integerValue,argument->Data,argument->DataLength);
++	if (integerValue > 1) {
++		Diagnostic->Stage = 38;
++		return STATUS_ACPI_INVALID_DATA;
++	}
++	*Uid = (INT32)integerValue;
++	Diagnostic->AcceptedUid = (ULONG)*Uid;
++	Diagnostic->Stage = 100;
++	return STATUS_SUCCESS;
++}
++
+ NTSTATUS
+ GetDeviceUID(
+ 	_In_ WDFDEVICE FxDevice,
+ 	_In_ PINT32 PUID
+ )
+ {
+-	NTSTATUS status = STATUS_ACPI_NOT_INITIALIZED;
++	NTSTATUS status;
++	ULONG_PTR bytesReturned = 0;
++	WDF_REQUEST_SEND_OPTIONS options;
+ 	ACPI_EVAL_INPUT_BUFFER_EX inputBuffer;
++	WDFMEMORY outputMemory = WDF_NO_HANDLE;
++	PACPI_EVAL_OUTPUT_BUFFER outputBuffer = NULL;
++	size_t outputBufferSize = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) + 32;
++	WDF_OBJECT_ATTRIBUTES attributes;
++	WDF_MEMORY_DESCRIPTOR inputMemDesc;
++	WDF_MEMORY_DESCRIPTOR outputMemDesc;
++	SSM4567_UID_DIAGNOSTIC diagnostic;
++	LARGE_INTEGER now;
++
++	RtlZeroMemory(&diagnostic, sizeof(diagnostic));
++	diagnostic.Schema = 1;
++	diagnostic.Build = SSM4567_DIAG_BUILD;
++	diagnostic.BufferCapacity = (ULONG)outputBufferSize;
++	diagnostic.AcceptedUid = MAXULONG;
++	diagnostic.IoctlStatus = (ULONG)STATUS_UNSUCCESSFUL;
++	diagnostic.Stage = 10;
++	diagnostic.Irql = (ULONG)KeGetCurrentIrql();
++	KeQuerySystemTime(&now);
++	diagnostic.SystemTimeLow = now.LowPart;
++	diagnostic.SystemTimeHigh = (ULONG)now.HighPart;
++	if (PUID == NULL) {
++		diagnostic.Stage = 11;
++		status = STATUS_INVALID_PARAMETER;
++		goto Exit;
++	}
++	*PUID = -1;
+ 	RtlZeroMemory(&inputBuffer, sizeof(inputBuffer));
+-
+ 	inputBuffer.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE_EX;
+-	status = RtlStringCchPrintfA(
+-		inputBuffer.MethodName,
+-		sizeof(inputBuffer.MethodName),
+-		"_UID"
+-	);
+-	if (!NT_SUCCESS(status)) {
+-		return status;
+-	}
+-
+-	WDFMEMORY outputMemory;
+-	PACPI_EVAL_OUTPUT_BUFFER outputBuffer;
+-	size_t outputArgumentBufferSize = 32;
+-	size_t outputBufferSize = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) + outputArgumentBufferSize;
+-
+-	WDF_OBJECT_ATTRIBUTES attributes;
++	status = RtlStringCchPrintfA(inputBuffer.MethodName,
++		sizeof(inputBuffer.MethodName), "_UID");
++	if (!NT_SUCCESS(status)) {
++		diagnostic.Stage = 12;
++		goto Exit;
++	}
+ 	WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+ 	attributes.ParentObject = FxDevice;
+-
+-	status = WdfMemoryCreate(&attributes,
+-		NonPagedPoolNx,
+-		0,
+-		outputBufferSize,
+-		&outputMemory,
+-		(PVOID*)&outputBuffer);
+-	if (!NT_SUCCESS(status)) {
+-		return status;
+-	}
+-
++	status = WdfMemoryCreate(&attributes, NonPagedPoolNx, SSM4567_POOL_TAG,
++		outputBufferSize, &outputMemory, (PVOID*)&outputBuffer);
++	if (!NT_SUCCESS(status)) {
++		diagnostic.Stage = 13;
++		goto Exit;
++	}
+ 	RtlZeroMemory(outputBuffer, outputBufferSize);
+-
+-	WDF_MEMORY_DESCRIPTOR inputMemDesc;
+-	WDF_MEMORY_DESCRIPTOR outputMemDesc;
+ 	WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inputMemDesc, &inputBuffer, (ULONG)sizeof(inputBuffer));
+ 	WDF_MEMORY_DESCRIPTOR_INIT_HANDLE(&outputMemDesc, outputMemory, NULL);
+-
++	WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
++	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options, WDF_REL_TIMEOUT_IN_SEC(5));
++
++	diagnostic.Stage = 14;
++	diagnostic.FinalStatus = (ULONG)STATUS_PENDING;
++	SaveUidDiagnostic(FxDevice, &diagnostic);
+ 	status = WdfIoTargetSendInternalIoctlSynchronously(
+-		WdfDeviceGetIoTarget(FxDevice),
+-		NULL,
+-		IOCTL_ACPI_EVAL_METHOD_EX,
+-		&inputMemDesc,
+-		&outputMemDesc,
+-		NULL,
+-		NULL
+-	);
+-	if (!NT_SUCCESS(status)) {
++		WdfDeviceGetIoTarget(FxDevice), NULL, IOCTL_ACPI_EVAL_METHOD_EX,
++		&inputMemDesc, &outputMemDesc, &options, &bytesReturned);
++	diagnostic.IoctlStatus = (ULONG)status;
++	diagnostic.BytesReturnedLow = (ULONG)bytesReturned;
++	diagnostic.BytesReturnedHigh = (ULONG)(((ULONGLONG)bytesReturned) >> 32);
++	if (!NT_SUCCESS(status)) {
++		// Do not decode/copy a failed IOCTL's possibly undefined output.
++		diagnostic.Stage = 20;
+ 		goto Exit;
+ 	}
+-
+-	if (outputBuffer->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE) {
+-		goto Exit;
+-	}
+-
+-	if (outputBuffer->Count < 1) {
+-		goto Exit;
+-	}
+-
+-	uint32_t uid;
+-	if (outputBuffer->Argument[0].DataLength >= 4) {
+-		uid = *(uint32_t*)outputBuffer->Argument->Data;
+-	}
+-	else if (outputBuffer->Argument[0].DataLength >= 2) {
+-		uid = *(uint16_t*)outputBuffer->Argument->Data;
+-	}
+-	else {
+-		uid = *(uint8_t*)outputBuffer->Argument->Data;
+-	}
+-	if (PUID) {
+-		*PUID = uid;
+-	}
+-	else {
+-		status = STATUS_ACPI_INVALID_ARGUMENT;
+-	}
++	status = ParseDeviceUID(outputBuffer, outputBufferSize, bytesReturned, PUID, &diagnostic);
+ Exit:
++	diagnostic.FinalStatus = (ULONG)status;
++	SaveUidDiagnostic(FxDevice, &diagnostic);
++	if (!NT_SUCCESS(status)) {
++		Ssm4567Print(DEBUG_LEVEL_ERROR, DBG_PNP,
++			"UID stage %lu status 0x%x ioctl 0x%x bytes %lu:%lu\n",
++			diagnostic.Stage, status, diagnostic.IoctlStatus,
++			diagnostic.BytesReturnedHigh, diagnostic.BytesReturnedLow);
++	}
+ 	if (outputMemory != WDF_NO_HANDLE) {
+ 		WdfObjectDelete(outputMemory);
+ 	}
+@@ -200,15 +293,14 @@
+ 	PSSM4567_CONTEXT pDevice
+ ) {
+ 	NTSTATUS status = STATUS_SUCCESS;
+-	if (!pDevice->SetUID) {
+-		status = STATUS_INVALID_DEVICE_STATE;
+-		return status;
++	if (!pDevice->SetUID || (pDevice->UID != 0 && pDevice->UID != 1)) {
++		return STATUS_INVALID_DEVICE_STATE;
+ 	}
+ 
+ 	//Power on Amp
+ 	status = ssm4567_set_power(pDevice, TRUE);
+ 	if (!NT_SUCCESS(status)) {
+-		return status;
++		goto PowerOff;
+ 	}
+ 
+ 	//Set Format
+@@ -222,7 +314,7 @@
+ 		SSM4567_SAI_CTRL_1_PDM,
+ 		fmt);
+ 	if (!NT_SUCCESS(status)) {
+-		return status;
++		goto PowerOff;
+ 	}
+ 
+ 	unsigned int rate = 48000; //48Khz 24 bit for SST
+@@ -241,38 +333,38 @@
+ 		SSM4567_DAC_FS_MASK,
+ 		format);
+ 	if (!NT_SUCCESS(status)) {
+-		return status;
++		goto PowerOff;
+ 	}
+ 
+ 	//Set TDM Slot
+ 	uint8_t slot = (uint8_t)pDevice->UID;
+ 	status = ssm4567_reg_update(pDevice, SSM4567_REG_SAI_CTRL_2, SSM4567_SAI_CTRL_2_AUTO_SLOT | SSM4567_SAI_CTRL_2_TDM_SLOT_MASK, SSM4567_SAI_CTRL_2_TDM_SLOT(slot));
+ 	if (!NT_SUCCESS(status)) {
+-		return status;
++		goto PowerOff;
+ 	}
+ 
+ 	//Set width to 48
+ 	status = ssm4567_reg_update(pDevice, SSM4567_REG_SAI_CTRL_1, SSM4567_SAI_CTRL_1_TDM_BLCKS_MASK, SSM4567_SAI_CTRL_1_TDM_BLCKS_48);
+ 	if (!NT_SUCCESS(status)) {
+-		return status;
++		goto PowerOff;
+ 	}
+ 
+ 	//Ensure unmuted
+ 	status = ssm4567_reg_update(pDevice, SSM4567_REG_DAC_CTRL, SSM4567_DAC_MUTE, 0);
+ 	if (!NT_SUCCESS(status)) {
+-		return status;
++		goto PowerOff;
+ 	}
+ 
+ 	//Enable high pass filter & low power mode
+ 	status = ssm4567_reg_update(pDevice, SSM4567_REG_DAC_CTRL, SSM4567_DAC_HPF | SSM4567_DAC_LPM, SSM4567_DAC_HPF | SSM4567_DAC_LPM);
+ 	if (!NT_SUCCESS(status)) {
+-		return status;
++		goto PowerOff;
+ 	}
+ 
+ 	//Enable Amp Boost
+ 	status = ssm4567_reg_update(pDevice, SSM4567_REG_POWER_CTRL, SSM4567_POWER_BOOST_PWDN, 0);
+ 	if (!NT_SUCCESS(status)) {
+-		return status;
++		goto PowerOff;
+ 	}
+ 
+ 	//Disable Battery/Voltage/Current Sense
+@@ -284,13 +376,13 @@
+ 		SSM4567_POWER_VSNS_PWDN |
+ 		SSM4567_POWER_ISNS_PWDN);
+ 	if (!NT_SUCCESS(status)) {
+-		return status;
++		goto PowerOff;
+ 	}
+ 
+ 	//Set Default Volume
+ 	status = ssm4567_reg_update(pDevice, SSM4567_REG_DAC_VOLUME, 0xFF, 0x40); //0x40 = 0 db
+ 	if (!NT_SUCCESS(status)) {
+-		return status;
++		goto PowerOff;
+ 	}
+ 
+ 	/*for (int i = 0; i <= 0x16; i++) {
+@@ -301,6 +393,16 @@
+ 	}*/
+ 
+ 	pDevice->DevicePoweredOn = TRUE;
++	return status;
++
++PowerOff:
++	// Keep the first failure, but make a bounded best-effort shutdown.
++	{
++		NTSTATUS shutdownStatus = ssm4567_set_power(pDevice, FALSE);
++		pDevice->DevicePoweredOn = !NT_SUCCESS(shutdownStatus);
++		Ssm4567Print(DEBUG_LEVEL_ERROR, DBG_PNP,
++			"StartCodec failed 0x%x, shutdown 0x%x\n", status, shutdownStatus);
++	}
+ 	return status;
+ }
+ 
+@@ -332,43 +434,70 @@
+ 
+ VOID
+ CsAudioCallbackFunction(
+-	IN PSSM4567_CONTEXT  pDevice,
+-	CsAudioArg* arg,
++	PVOID CallbackContext,
++	PVOID Argument1,
+ 	PVOID Argument2
+ ) {
+-	if (!pDevice) {
++	PSSM4567_CONTEXT pDevice = (PSSM4567_CONTEXT)CallbackContext;
++	const CsAudioArg* arg = (const CsAudioArg*)Argument1;
++	CsAudioArg localArg;
++	ULONG callbackIrql=(ULONG)KeGetCurrentIrql();
++
++	// This is a trusted kernel callback ABI, not a user-mode buffer.
++	if (pDevice == NULL || arg == NULL || Argument2 == &CsAudioArg2 ||
++		arg->argSz < (UINT32)FIELD_OFFSET(CsAudioArg, formatOverride)) {
+ 		return;
+ 	}
+-
+-	if (Argument2 == &CsAudioArg2) {
++	RtlZeroMemory(&localArg, sizeof(localArg));
++	RtlCopyMemory(&localArg, arg, min(arg->argSz, sizeof(localArg)));
++
++	WdfSpinLockAcquire(pDevice->CSAudioLock);
++	pDevice->CallbackCount++;
++	pDevice->LastEndpoint=localArg.endpointType;
++	pDevice->LastRequest=localArg.endpointRequest;
++	pDevice->LastArgSize=arg->argSz;
++	pDevice->LastCallbackIrql=callbackIrql;
++	if(localArg.endpointType==CSAudioEndpointTypeDSP && localArg.endpointRequest==CSAudioEndpointRegister)pDevice->DspRegisterCount++;
++	else if(localArg.endpointType==CSAudioEndpointTypeSpeaker && localArg.endpointRequest==CSAudioEndpointStart)pDevice->SpeakerStartCount++;
++	else if(localArg.endpointType==CSAudioEndpointTypeSpeaker && localArg.endpointRequest==CSAudioEndpointStop)pDevice->SpeakerStopCount++;
++	else pDevice->OtherCallbackCount++;
++	WdfSpinLockRelease(pDevice->CSAudioLock);
++	if (localArg.endpointType == CSAudioEndpointTypeDSP &&
++		localArg.endpointRequest == CSAudioEndpointRegister) {
++		CSAudioRegisterEndpoint(pDevice);
++		WdfWorkItemEnqueue(pDevice->RuntimeWorkItem);
+ 		return;
+ 	}
+-
++	if (localArg.endpointType != CSAudioEndpointTypeSpeaker ||
++		(localArg.endpointRequest != CSAudioEndpointStart &&
++		 localArg.endpointRequest != CSAudioEndpointStop)) {
++		WdfWorkItemEnqueue(pDevice->RuntimeWorkItem);
++		return;
++	}
++
++	// ExNotifyCallback runs at the notifying driver's IRQL (up to DISPATCH).
++	// Never wait for D0 here. Serialize and balance the nonblocking idle ref.
++	WdfSpinLockAcquire(pDevice->CSAudioLock);
+ 	pDevice->CSAudioManaged = TRUE;
+-
+-	CsAudioArg localArg;
+-	RtlZeroMemory(&localArg, sizeof(CsAudioArg));
+-	RtlCopyMemory(&localArg, arg, min(arg->argSz, sizeof(CsAudioArg)));
+-
+-	if (localArg.endpointType == CSAudioEndpointTypeDSP && localArg.endpointRequest == CSAudioEndpointRegister) {
+-		CSAudioRegisterEndpoint(pDevice);
+-	}
+-	else if (localArg.endpointType != CSAudioEndpointTypeSpeaker) {
+-		return;
+-	}
+-
+ 	if (localArg.endpointRequest == CSAudioEndpointStop) {
+ 		if (pDevice->CSAudioRequestsOn) {
+ 			WdfDeviceResumeIdle(pDevice->FxDevice);
+ 			pDevice->CSAudioRequestsOn = FALSE;
+ 		}
+ 	}
+-	if (localArg.endpointRequest == CSAudioEndpointStart) {
+-		if (!pDevice->CSAudioRequestsOn) {
+-			WdfDeviceStopIdle(pDevice->FxDevice, TRUE);
++	else if (!pDevice->CSAudioRequestsOn) {
++		NTSTATUS status = WdfDeviceStopIdle(pDevice->FxDevice, FALSE);
++		pDevice->LastIdleStatus=status;
++		if (NT_SUCCESS(status)) { // STATUS_PENDING also owns an idle reference.
+ 			pDevice->CSAudioRequestsOn = TRUE;
+ 		}
+-	}
++		else {
++			Ssm4567Print(DEBUG_LEVEL_ERROR, DBG_PNP,
++				"StopIdle failed 0x%x\n", status);
++		}
++	}
++	WdfSpinLockRelease(pDevice->CSAudioLock);
++	WdfWorkItemEnqueue(pDevice->RuntimeWorkItem);
+ }
+ 
+ NTSTATUS
+@@ -402,6 +531,9 @@
+ 	NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+ 
+ 	UNREFERENCED_PARAMETER(FxResourcesRaw);
++	pDevice->SetUID = FALSE;
++	pDevice->UID = -1;
++	SaveDevicePhase(FxDevice, 1, STATUS_PENDING, pDevice->UID);
+ 
+ 	//
+ 	// Parse the peripheral's resources.
+@@ -417,6 +549,11 @@
+ 
+ 		pDescriptor = WdfCmResourceListGetDescriptor(
+ 			FxResourcesTranslated, i);
++
++		if (pDescriptor == NULL) {
++			SaveDevicePhase(FxDevice, 2, STATUS_DEVICE_CONFIGURATION_ERROR, pDevice->UID);
++			return STATUS_DEVICE_CONFIGURATION_ERROR;
++		}
+ 
+ 		switch (pDescriptor->Type)
+ 		{
+@@ -455,11 +592,12 @@
+ 
+ 	if (fSpbResourceFound == FALSE)
+ 	{
+-		status = STATUS_NOT_FOUND;
++		SaveDevicePhase(FxDevice, 3, STATUS_NOT_FOUND, pDevice->UID);
++		return STATUS_NOT_FOUND;
+ 	}
+ 
+ 	status = SpbTargetInitialize(FxDevice, &pDevice->I2CContext);
+-
++	SaveDevicePhase(FxDevice, 4, status, pDevice->UID);
+ 	if (!NT_SUCCESS(status))
+ 	{
+ 		return status;
+@@ -467,9 +605,12 @@
+ 
+ 	status = GetDeviceUID(FxDevice, &pDevice->UID);
+ 	if (!NT_SUCCESS(status)) {
++		SaveDevicePhase(FxDevice, 5, status, pDevice->UID);
++		SpbTargetDeinitialize(FxDevice, &pDevice->I2CContext);
+ 		return status;
+ 	}
+ 	pDevice->SetUID = TRUE;
++	SaveDevicePhase(FxDevice, 6, status, pDevice->UID);
+ 
+ 	return status;
+ }
+@@ -501,18 +642,37 @@
+ 	UNREFERENCED_PARAMETER(FxResourcesTranslated);
+ 
+ 	SpbTargetDeinitialize(FxDevice, &pDevice->I2CContext);
+-
++	pDevice->SetUID = FALSE;
++	pDevice->UID = -1;
++
++	return status;
++}
++
++VOID
++OnSelfManagedIoCleanup(
++	_In_ WDFDEVICE FxDevice
++) {
++	PSSM4567_CONTEXT pDevice = GetDeviceContext(FxDevice);
++
++	// Self-managed I/O callback lifetime spans resource rebalances.
+ 	if (pDevice->CSAudioAPICallbackObj) {
+ 		ExUnregisterCallback(pDevice->CSAudioAPICallbackObj);
+ 		pDevice->CSAudioAPICallbackObj = NULL;
+ 	}
+ 
+ 	if (pDevice->CSAudioAPICallback) {
+-		ObfDereferenceObject(pDevice->CSAudioAPICallback);
++		ObDereferenceObject(pDevice->CSAudioAPICallback);
+ 		pDevice->CSAudioAPICallback = NULL;
+ 	}
+ 
+-	return status;
++	WdfWorkItemFlush(pDevice->RuntimeWorkItem);
++	// Unregister waits for active callbacks; no new idle refs can arrive.
++	WdfSpinLockAcquire(pDevice->CSAudioLock);
++	if (pDevice->CSAudioRequestsOn) {
++		WdfDeviceResumeIdle(pDevice->FxDevice);
++		pDevice->CSAudioRequestsOn = FALSE;
++	}
++	WdfSpinLockRelease(pDevice->CSAudioLock);
+ }
+ 
+ NTSTATUS
+@@ -551,13 +711,27 @@
+ 		pDevice
+ 	);
+ 	if (!pDevice->CSAudioAPICallbackObj) {
+-
++		ObDereferenceObject(pDevice->CSAudioAPICallback);
++		pDevice->CSAudioAPICallback = NULL;
+ 		return STATUS_NO_CALLBACK_ACTIVE;
+ 	}
+ 
+ 	CSAudioRegisterEndpoint(pDevice);
+-
+-	return status;
++	SaveRuntimeDiagnostic(FxDevice);
++
++	return status;
++}
++
++VOID ReadCodecDiagnostic(PSSM4567_CONTEXT pDevice, ULONG Phase)
++{
++	UCHAR values[4]={0};ULONG mask=0;ULONG i;
++	const UCHAR registers[4]={SSM4567_REG_POWER_CTRL,SSM4567_REG_DAC_CTRL,SSM4567_REG_SAI_CTRL_1,SSM4567_REG_SAI_CTRL_2};
++	NTSTATUS firstStatus=STATUS_SUCCESS;
++	for(i=0;i<4;i++){
++		NTSTATUS s=ssm4567_reg_read(pDevice,registers[i],&values[i]);
++		if(NT_SUCCESS(s))mask|=1UL<<i;else if(NT_SUCCESS(firstStatus))firstStatus=s;
++	}
++	SaveRegisterDiagnostic(pDevice->FxDevice,Phase,mask,values,firstStatus);
+ }
+ 
+ NTSTATUS
+@@ -588,6 +762,11 @@
+ 	NTSTATUS status = STATUS_SUCCESS;
+ 
+ 	status = StartCodec(pDevice);
++	pDevice->D0EntryCount++;
++	pDevice->LastCodecStatus=status;
++	if(NT_SUCCESS(status))ReadCodecDiagnostic(pDevice,1);
++	SaveDevicePhase(FxDevice, 7, status, pDevice->UID);
++	SaveRuntimeDiagnostic(FxDevice);
+ 
+ 	return status;
+ }
+@@ -620,8 +799,16 @@
+ 	NTSTATUS status = STATUS_SUCCESS;
+ 
+ 	status = StopCodec(pDevice);
+-
+-	return STATUS_SUCCESS;
++	pDevice->D0ExitCount++;
++	pDevice->LastCodecStatus=status;
++	SaveRuntimeDiagnostic(FxDevice);
++	// Do not overwrite a failed D0Entry's phase when its cleanup succeeds.
++	if (!NT_SUCCESS(status)) {
++		SaveDevicePhase(FxDevice, 8, status, pDevice->UID);
++		Ssm4567Print(DEBUG_LEVEL_ERROR, DBG_PNP,
++			"StopCodec failed 0x%x\n", status);
++	}
++	return status;
+ }
+ 
+ NTSTATUS
+@@ -636,10 +823,12 @@
+ 	WDFDEVICE                     device;
+ 	WDFQUEUE                      queue;
+ 	PSSM4567_CONTEXT               devContext;
++	ULONG diagnosticSlot=AllocateDiagnosticSlot();
+ 
+ 	UNREFERENCED_PARAMETER(Driver);
+ 
+ 	PAGED_CODE();
++	SaveEarlyDiagnostic(diagnosticSlot,10,STATUS_PENDING);
+ 
+ 	Ssm4567Print(DEBUG_LEVEL_INFO, DBG_PNP,
+ 		"Ssm4567EvtDeviceAdd called\n");
+@@ -651,6 +840,7 @@
+ 		pnpCallbacks.EvtDevicePrepareHardware = OnPrepareHardware;
+ 		pnpCallbacks.EvtDeviceReleaseHardware = OnReleaseHardware;
+ 		pnpCallbacks.EvtDeviceSelfManagedIoInit = OnSelfManagedIoInit;
++		pnpCallbacks.EvtDeviceSelfManagedIoCleanup = OnSelfManagedIoCleanup;
+ 		pnpCallbacks.EvtDeviceD0Entry = OnD0Entry;
+ 		pnpCallbacks.EvtDeviceD0Exit = OnD0Exit;
+ 
+@@ -661,7 +851,14 @@
+ 	// Setup the device context
+ 	//
+ 
++	{
++		DECLARE_CONST_UNICODE_STRING(security,L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
++		WdfDeviceInitSetCharacteristics(DeviceInit,FILE_AUTOGENERATED_DEVICE_NAME,TRUE);
++		status=WdfDeviceInitAssignSDDLString(DeviceInit,&security);
++		if(!NT_SUCCESS(status))return status;
++	}
+ 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, SSM4567_CONTEXT);
++	attributes.ExecutionLevel = WdfExecutionLevelPassive;
+ 
+ 	//
+ 	// Create a framework device object.This call will in turn create
+@@ -670,6 +867,11 @@
+ 	//
+ 
+ 	status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
++	SaveEarlyDiagnostic(diagnosticSlot,11,status);
++	if(NT_SUCCESS(status)){
++		GetDeviceContext(device)->DiagnosticSlot=diagnosticSlot;
++		SaveDeviceIdentity(device);
++	}
+ 
+ 	if (!NT_SUCCESS(status))
+ 	{
+@@ -690,12 +892,16 @@
+ 	WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);
+ 
+ 	queueConfig.EvtIoInternalDeviceControl = Ssm4567EvtInternalDeviceControl;
++	queueConfig.EvtIoDeviceControl = Ssm4567EvtDiagnosticControl;
++	status=WdfDeviceCreateDeviceInterface(device,&GUID_CHELL_SSM_DIAGNOSTIC,NULL);
++	if(!NT_SUCCESS(status))return status;
+ 
+ 	status = WdfIoQueueCreate(device,
+ 		&queueConfig,
+ 		WDF_NO_OBJECT_ATTRIBUTES,
+ 		&queue
+ 	);
++	SaveEarlyDiagnostic(diagnosticSlot,12,status);
+ 
+ 	if (!NT_SUCCESS(status))
+ 	{
+@@ -713,6 +919,22 @@
+ 
+ 	devContext->FxDevice = device;
+ 	devContext->CSAudioManaged = FALSE;
++	devContext->UID = -1;
++
++	WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
++	attributes.ParentObject = device;
++	status = WdfSpinLockCreate(&attributes, &devContext->CSAudioLock);
++	SaveEarlyDiagnostic(diagnosticSlot,13,status);
++	if (!NT_SUCCESS(status)) {
++		return status;
++	}
++	{
++		WDF_WORKITEM_CONFIG workConfig;
++		WDF_WORKITEM_CONFIG_INIT(&workConfig,RuntimeDiagnosticWorkItem);
++		workConfig.AutomaticSerialization=FALSE;
++		status=WdfWorkItemCreate(&workConfig,&attributes,&devContext->RuntimeWorkItem);
++		if(!NT_SUCCESS(status))return status;
++	}
+ 
+ 	WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchManual);
+ 
+@@ -723,6 +945,7 @@
+ 		WDF_NO_OBJECT_ATTRIBUTES,
+ 		&devContext->ReportQueue
+ 	);
++	SaveEarlyDiagnostic(diagnosticSlot,14,status);
+ 
+ 	if (!NT_SUCCESS(status))
+ 	{
+@@ -739,9 +962,32 @@
+ 	IdleSettings.IdleTimeout = 1000;
+ 	IdleSettings.Enabled = WdfTrue;
+ 
+-	WdfDeviceAssignS0IdleSettings(devContext->FxDevice, &IdleSettings);
+-
+-	return status;
++	status = WdfDeviceAssignS0IdleSettings(devContext->FxDevice, &IdleSettings);
++	SaveEarlyDiagnostic(diagnosticSlot,15,status);
++
++	return status;
++}
++
++VOID Ssm4567EvtDiagnosticControl(WDFQUEUE Queue,WDFREQUEST Request,size_t OutputLength,size_t InputLength,ULONG Code)
++{
++	WDFDEVICE device=WdfIoQueueGetDevice(Queue);
++	PSSM4567_CONTEXT p=GetDeviceContext(device);
++	ULONG* r=NULL;NTSTATUS status;ULONG i;
++	const UCHAR regs[8]={0x00,0x02,0x03,0x04,0x05,0x10,0x11,0x12};
++	if(Code!=IOCTL_CHELL_READ_STATE || InputLength!=0){WdfRequestComplete(Request,STATUS_INVALID_DEVICE_REQUEST);return;}
++	if(OutputLength<26*sizeof(ULONG)){WdfRequestComplete(Request,STATUS_BUFFER_TOO_SMALL);return;}
++	status=WdfRequestRetrieveOutputBuffer(Request,26*sizeof(ULONG),(PVOID*)&r,NULL);
++	if(!NT_SUCCESS(status)){WdfRequestComplete(Request,status);return;}
++	RtlZeroMemory(r,26*sizeof(ULONG));r[0]=SSM4567_DIAG_BUILD;r[1]=(ULONG)p->UID;
++	WdfSpinLockAcquire(p->CSAudioLock);
++	r[2]=p->CallbackCount;r[3]=p->SpeakerStartCount;r[4]=p->SpeakerStopCount;r[5]=p->CSAudioRequestsOn;
++	r[6]=p->D0EntryCount;r[7]=p->D0ExitCount;r[8]=p->DevicePoweredOn;r[9]=(ULONG)p->LastIdleStatus;
++	WdfSpinLockRelease(p->CSAudioLock);
++	for(i=0;i<8;i++){
++		UCHAR value=0;status=ssm4567_reg_read(p,regs[i],&value);r[10+i]=(ULONG)status;
++		if(NT_SUCCESS(status))r[18+i]=value;
++	}
++	WdfRequestCompleteWithInformation(Request,STATUS_SUCCESS,26*sizeof(ULONG));
+ }
+ 
+ VOID
+--- a/ssm4567/ssm4567.h
++++ b/ssm4567/ssm4567.h
+@@ -12,12 +12,10 @@
+ #pragma warning(default:4214)
+ #include <wdf.h>
+ 
+-#include <portcls.h>
+-
+ #include <acpiioct.h>
+ #include <ntstrsafe.h>
+ 
+-#include <stdint.h>
++#include "stdint.h"
+ 
+ #include "spb.h"
+ 
+@@ -51,26 +49,30 @@
+ } CSAudioEndpointRequest;
+ 
+ typedef struct CSAUDIOFORMATOVERRIDE {
+-	UINT16 channels;
+-	UINT16 frequency;
+-	UINT16 bitsPerSample;
+-	UINT16 validBitsPerSample;
+-	BOOL force32BitOutputContainer;
++	USHORT channels;
++	USHORT frequency;
++	USHORT bitsPerSample;
++	USHORT validBitsPerSample;
++	LONG force32BitOutputContainer;
+ } CsAudioFormatOverride;
+ 
+ typedef struct CSAUDIOARG {
+-	UINT32 argSz;
++	ULONG argSz;
+ 	CSAudioEndpointType endpointType;
+ 	CSAudioEndpointRequest endpointRequest;
+-	union {
+-		CsAudioFormatOverride formatOverride;
+-	};
++	// Single-member union removed without changing the external callback ABI.
++	CsAudioFormatOverride formatOverride;
+ } CsAudioArg, * PCsAudioArg;
++
++C_ASSERT(sizeof(CsAudioFormatOverride) == 12);
++C_ASSERT(sizeof(CsAudioArg) == 24);
++C_ASSERT(FIELD_OFFSET(CsAudioArg, formatOverride) == 12);
+ 
+ typedef struct _SSM4567_CONTEXT
+ {
+ 
+ 	WDFDEVICE FxDevice;
++	ULONG DiagnosticSlot;
+ 
+ 	WDFQUEUE ReportQueue;
+ 
+@@ -84,8 +86,23 @@
+ 	PCALLBACK_OBJECT CSAudioAPICallback;
+ 	PVOID CSAudioAPICallbackObj;
+ 
+-	BOOL CSAudioManaged;
++	BOOLEAN CSAudioManaged;
+ 	BOOLEAN CSAudioRequestsOn;
++	WDFSPINLOCK CSAudioLock;
++	WDFWORKITEM RuntimeWorkItem;
++	ULONG CallbackCount;
++	ULONG DspRegisterCount;
++	ULONG SpeakerStartCount;
++	ULONG SpeakerStopCount;
++	ULONG OtherCallbackCount;
++	ULONG LastEndpoint;
++	ULONG LastRequest;
++	ULONG LastArgSize;
++	ULONG LastCallbackIrql;
++	NTSTATUS LastIdleStatus;
++	ULONG D0EntryCount;
++	ULONG D0ExitCount;
++	NTSTATUS LastCodecStatus;
+ 
+ } SSM4567_CONTEXT, *PSSM4567_CONTEXT;
+ 
+@@ -104,6 +121,7 @@
+ EVT_WDFDEVICE_WDM_IRP_PREPROCESS Ssm4567EvtWdmPreprocessMnQueryId;
+ 
+ EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL Ssm4567EvtInternalDeviceControl;
++EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL Ssm4567EvtDiagnosticControl;
+ 
+ //
+ // Helper macros
+@@ -117,18 +135,14 @@
+ #define DBG_PNP   2
+ #define DBG_IOCTL 4
+ 
+-#if 0
+-#define Ssm4567Print(dbglevel, dbgcatagory, fmt, ...) {          \
+-    if (Ssm4567DebugLevel >= dbglevel &&                         \
+-        (Ssm4567DebugCatagories && dbgcatagory))                 \
+-	    {                                                           \
+-        DbgPrint(DRIVERNAME);                                   \
+-        DbgPrint(fmt, __VA_ARGS__);                             \
+-	    }                                                           \
+-}
+-#else
+-#define Ssm4567Print(dbglevel, fmt, ...) {                       \
+-}
+-#endif
++// Error-only default; no per-register or high-volume playback logging.
++#define Ssm4567Print(dbglevel, dbgcategory, ...) do {            \
++    if ((dbglevel) == DEBUG_LEVEL_ERROR &&                      \
++        Ssm4567DebugLevel >= (dbglevel) &&                       \
++        (Ssm4567DebugCatagories & (dbgcategory))) {              \
++        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,      \
++            DRIVERNAME __VA_ARGS__);                          \
++    }                                                          \
++} while (0)
+ 
+ #endif
+\ No newline at end of file
+--- a/ssm4567/ssm4567.inf
++++ b/ssm4567/ssm4567.inf
+@@ -16,7 +16,7 @@
+ Class       = Media
+ ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+ Provider    = CoolStar
+-DriverVer   = 2/23/2022,1.0.0
++DriverVer   = 12/12/2026,1.0.2.7
+ CatalogFile = ssm4567.cat
+ PnpLockdown=1
+ 
+@@ -57,6 +57,12 @@
+ [Ssm4567_Device.NT.Services]
+ AddService = ssm4567,%SPSVCINST_ASSOCSERVICE%, Ssm4567_Service_Inst
+ 
++[Ssm4567_Device.NT.Wdf]
++KmdfService = ssm4567, Ssm4567_Wdf
++
++[Ssm4567_Wdf]
++KmdfLibraryVersion = 1.31
++
+ ; -------------- ssm4567 driver install sections
+ [Ssm4567_Service_Inst]
+ DisplayName    = %ssm4567.SVCDESC%
+--- a/ssm4567/ssm4567.rc
++++ b/ssm4567/ssm4567.rc
+@@ -21,10 +21,11 @@
+ #define VER_LEGALCOPYRIGHT_YEARS    "2023"
+ #define VER_LEGALCOPYRIGHT_STR	    "Copyright (C) " VER_LEGALCOPYRIGHT_YEARS " CoolStar."
+ 
+-#define VER_FILEVERSION 1,0,2,0
+-#define VER_PRODUCTVERSION_STR "1.0.2.0"
+-#define VER_PRODUCTVERSION 1,0,2,0
+-#define LVER_PRODUCTVERSION_STR L"1.0.2.0"
++// Locally modified test build; not an official CoolStar release.
++#define VER_FILEVERSION 1,0,2,7
++#define VER_PRODUCTVERSION_STR "1.0.2.7"
++#define VER_PRODUCTVERSION 1,0,2,7
++#define LVER_PRODUCTVERSION_STR L"1.0.2.7"
+ 
+ #define VER_FILEFLAGSMASK		(VS_FF_DEBUG | VS_FF_PRERELEASE)
+ #ifdef DEBUG
+--- a/ssm4567/ssm4567.vcxproj
++++ b/ssm4567/ssm4567.vcxproj
+@@ -63,7 +63,14 @@
+     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+   </ImportGroup>
+   <PropertyGroup Label="UserMacros" />
+-  <PropertyGroup />
++  <PropertyGroup>
++    <_NT_TARGET_VERSION>0x0A000008</_NT_TARGET_VERSION>
++    <KmdfLibraryVersion>1.31</KmdfLibraryVersion>
++    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
++    <KMDF_VERSION_MINOR>31</KMDF_VERSION_MINOR>
++    <EnableDeployment>false</EnableDeployment>
++    <SignMode>Off</SignMode>
++  </PropertyGroup>
+   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
+     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
+   </PropertyGroup>
+@@ -132,6 +139,14 @@
+       <FileDigestAlgorithm>SHA256</FileDigestAlgorithm>
+     </DriverSign>
+   </ItemDefinitionGroup>
++  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
++    <ClCompile>
++      <TreatWarningAsError>true</TreatWarningAsError>
++    </ClCompile>
++    <Inf>
++      <TimeStamp>1.0.2.7</TimeStamp>
++    </Inf>
++  </ItemDefinitionGroup>
+   <ItemGroup>
+     <Inf Include="ssm4567.inf" />
+   </ItemGroup>
+@@ -140,6 +155,7 @@
+     <FilesToPackage Include="@(Inf->'%(CopyOutput)')" Condition="'@(Inf)'!=''" />
+   </ItemGroup>
+   <ItemGroup>
++    <ClInclude Include="diagnostics.h" />
+     <ClInclude Include="registers.h" />
+     <ClInclude Include="resource.h" />
+     <ClInclude Include="spb.h" />
+@@ -148,6 +164,7 @@
+     <ClInclude Include="ssm4567.h" />
+   </ItemGroup>
+   <ItemGroup>
++    <ClCompile Include="diagnostics.c" />
+     <ClCompile Include="spb.c" />
+     <ClCompile Include="ssm4567.c" />
+   </ItemGroup>
+--- a/ssm4567/stdint.h
++++ b/ssm4567/stdint.h
+@@ -1,3 +1,11 @@
+-#include <stdint.h>
++#ifndef SSM4567_STDINT_H
++#define SSM4567_STDINT_H
+ 
+-#define BIT(nr)                 (1UL << (nr))
+\ No newline at end of file
++// Use WDK fixed-width types, not the user-mode MSVC CRT headers.
++typedef UINT8 uint8_t;
++typedef UINT16 uint16_t;
++typedef UINT32 uint32_t;
++
++#define BIT(nr)                 (1UL << (nr))
++
++#endif
+\ No newline at end of file

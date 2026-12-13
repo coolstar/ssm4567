@@ -63,7 +63,14 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
-  <PropertyGroup />
+  <PropertyGroup>
+    <_NT_TARGET_VERSION>0x0A000008</_NT_TARGET_VERSION>
+    <KmdfLibraryVersion>1.31</KmdfLibraryVersion>
+    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>31</KMDF_VERSION_MINOR>
+    <EnableDeployment>false</EnableDeployment>
+    <SignMode>Off</SignMode>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
   </PropertyGroup>
@@ -132,6 +139,14 @@
       <FileDigestAlgorithm>SHA256</FileDigestAlgorithm>
     </DriverSign>
   </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile>
+      <TreatWarningAsError>true</TreatWarningAsError>
+    </ClCompile>
+    <Inf>
+      <TimeStamp>1.0.2.7</TimeStamp>
+    </Inf>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <Inf Include="ssm4567.inf" />
   </ItemGroup>
@@ -140,6 +155,7 @@
     <FilesToPackage Include="@(Inf->'%(CopyOutput)')" Condition="'@(Inf)'!=''" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="diagnostics.h" />
     <ClInclude Include="registers.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="spb.h" />
@@ -148,6 +164,7 @@
     <ClInclude Include="ssm4567.h" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="diagnostics.c" />
     <ClCompile Include="spb.c" />
     <ClCompile Include="ssm4567.c" />
   </ItemGroup>
