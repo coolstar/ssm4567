@@ -1,0 +1,12 @@
+{
+  "upstream": "https://github.com/coolstar/ssm4567",
+  "commit": "8bb6d0e6145468d9f5aaea0135a1cf40ff9898d9",
+  "version": "1.0.2.7",
+  "coreSourceMatchesTestedWorktree": true,
+  "upstreamPatchByteExactRoundtrip": true,
+  "userConfirmedAudibleOutput": true,
+  "fullCompatibilityAndPowerRegressionCompleted": false,
+  "binaryDistribution": false,
+  "privateTargetLogsIncluded": false,
+  "signingMaterialIncluded": false
+}

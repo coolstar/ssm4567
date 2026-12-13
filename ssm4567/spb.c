@@ -18,12 +18,15 @@ Revision History:
 
 --*/
 
+// Locally modified 2026-12-12: bounded I/O, short-transfer errors and cleanup.
+// Test build only; no changes to the amplifier's default gain or format.
 #include "ssm4567.h"
 #include "spb.h"
 #include <reshub.h>
+#include <spb.h>
 
 static ULONG Ssm4567DebugLevel = 100;
-static ULONG Ssm4567DebugCatagories = DBG_INIT || DBG_PNP || DBG_IOCTL;
+static ULONG Ssm4567DebugCatagories = DBG_INIT | DBG_PNP | DBG_IOCTL;
 
 NTSTATUS
 SpbDoWriteDataSynchronously(
@@ -56,6 +59,8 @@ NTSTATUS Status indicating success or failure
 	WDFMEMORY memory;
 	WDF_MEMORY_DESCRIPTOR memoryDescriptor;
 	NTSTATUS status;
+	ULONG_PTR bytesWritten = 0;
+	WDF_REQUEST_SEND_OPTIONS options;
 
 	length = Length;
 	memory = NULL;
@@ -64,7 +69,7 @@ NTSTATUS Status indicating success or failure
 	{
 		status = WdfMemoryCreate(
 			WDF_NO_OBJECT_ATTRIBUTES,
-			NonPagedPool,
+			NonPagedPoolNx,
 			SSM4567_POOL_TAG,
 			length,
 			&memory,
@@ -97,13 +102,18 @@ NTSTATUS Status indicating success or failure
 
 	RtlCopyMemory(buffer, Data, length);
 
+	WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options, WDF_REL_TIMEOUT_IN_SEC(2));
 	status = WdfIoTargetSendWriteSynchronously(
 		SpbContext->SpbIoTarget,
 		NULL,
 		&memoryDescriptor,
 		NULL,
-		NULL,
-		NULL);
+		&options,
+		&bytesWritten);
+	if (NT_SUCCESS(status) && bytesWritten != length) {
+		status = STATUS_DEVICE_DATA_ERROR;
+	}
 
 	if (!NT_SUCCESS(status))
 	{
@@ -192,6 +202,26 @@ NTSTATUS Status indicating success or failure
 	WDF_MEMORY_DESCRIPTOR memoryDescriptor;
 	NTSTATUS status;
 	ULONG_PTR bytesRead;
+	WDF_REQUEST_SEND_OPTIONS options;
+	// All current register reads are one address byte + one data byte.
+	if(SendLength==1 && Length==1){
+		SPB_TRANSFER_LIST_AND_ENTRIES(2) sequence;
+		WDF_MEMORY_DESCRIPTOR descriptor;
+		UCHAR result=0;
+		ULONG_PTR transferred=0;
+		SPB_TRANSFER_LIST_INIT(&sequence.List,2);
+		sequence.List.Transfers[0]=SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(SpbTransferDirectionToDevice,0,SendData,1);
+		sequence.List.Transfers[1]=SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(SpbTransferDirectionFromDevice,0,&result,1);
+		WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor,&sequence,sizeof(sequence));
+		WDF_REQUEST_SEND_OPTIONS_INIT(&options,WDF_REQUEST_SEND_OPTION_TIMEOUT);
+		WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options,WDF_REL_TIMEOUT_IN_SEC(2));
+		WdfWaitLockAcquire(SpbContext->SpbLock,NULL);
+		status=WdfIoTargetSendIoctlSynchronously(SpbContext->SpbIoTarget,NULL,IOCTL_SPB_EXECUTE_SEQUENCE,&descriptor,NULL,&options,&transferred);
+		WdfWaitLockRelease(SpbContext->SpbLock);
+		if(NT_SUCCESS(status) && transferred!=2)return STATUS_DEVICE_DATA_ERROR;
+		if(NT_SUCCESS(status))RtlCopyMemory(Data,&result,1);
+		return status;
+	}
 
 	WdfWaitLockAcquire(SpbContext->SpbLock, NULL);
 
@@ -221,7 +251,7 @@ NTSTATUS Status indicating success or failure
 	{
 		status = WdfMemoryCreate(
 			WDF_NO_OBJECT_ATTRIBUTES,
-			NonPagedPool,
+			NonPagedPoolNx,
 			SSM4567_POOL_TAG,
 			Length,
 			&memory,
@@ -253,16 +283,20 @@ NTSTATUS Status indicating success or failure
 	}
 
 
+	WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options, WDF_REL_TIMEOUT_IN_SEC(2));
 	status = WdfIoTargetSendReadSynchronously(
 		SpbContext->SpbIoTarget,
 		NULL,
 		&memoryDescriptor,
 		NULL,
-		NULL,
+		&options,
 		&bytesRead);
+	if (NT_SUCCESS(status) && bytesRead != Length) {
+		status = STATUS_DEVICE_DATA_ERROR;
+	}
 
-	if (!NT_SUCCESS(status) ||
-		bytesRead != Length)
+	if (!NT_SUCCESS(status))
 	{
 		Ssm4567Print(
 			DEBUG_LEVEL_ERROR,
@@ -313,24 +347,27 @@ NTSTATUS Status indicating success or failure
 --*/
 {
 	UNREFERENCED_PARAMETER(FxDevice);
-	UNREFERENCED_PARAMETER(SpbContext);
-
-	//
-	// Free any SPB_CONTEXT allocations here
-	//
+	// Called after D0 I/O is quiesced, or after partial initialization.
+	// Delete the target as well as its buffers; null handles for repeat release.
+	if (SpbContext->SpbIoTarget != NULL)
+	{
+		WdfObjectDelete(SpbContext->SpbIoTarget);
+		SpbContext->SpbIoTarget = NULL;
+	}
 	if (SpbContext->SpbLock != NULL)
 	{
 		WdfObjectDelete(SpbContext->SpbLock);
+		SpbContext->SpbLock = NULL;
 	}
-
 	if (SpbContext->ReadMemory != NULL)
 	{
 		WdfObjectDelete(SpbContext->ReadMemory);
+		SpbContext->ReadMemory = NULL;
 	}
-
 	if (SpbContext->WriteMemory != NULL)
 	{
 		WdfObjectDelete(SpbContext->WriteMemory);
+		SpbContext->WriteMemory = NULL;
 	}
 }
 
@@ -380,7 +417,6 @@ NTSTATUS Status indicating success or failure
 			"Error creating IoTarget object - %!STATUS!",
 			status);
 
-		WdfObjectDelete(SpbContext->SpbIoTarget);
 		goto exit;
 	}
 
@@ -430,8 +466,8 @@ NTSTATUS Status indicating success or failure
 	// Spb transaction sizes to avoid pool fragmentation in most cases
 	//
 	status = WdfMemoryCreate(
-		WDF_NO_OBJECT_ATTRIBUTES,
-		NonPagedPool,
+		&objectAttributes,
+		NonPagedPoolNx,
 		SSM4567_POOL_TAG,
 		DEFAULT_SPB_BUFFER_SIZE,
 		&SpbContext->WriteMemory,
@@ -448,8 +484,8 @@ NTSTATUS Status indicating success or failure
 	}
 
 	status = WdfMemoryCreate(
-		WDF_NO_OBJECT_ATTRIBUTES,
-		NonPagedPool,
+		&objectAttributes,
+		NonPagedPoolNx,
 		SSM4567_POOL_TAG,
 		DEFAULT_SPB_BUFFER_SIZE,
 		&SpbContext->ReadMemory,
@@ -469,7 +505,7 @@ NTSTATUS Status indicating success or failure
 	// Allocate a waitlock to guard access to the default buffers
 	//
 	status = WdfWaitLockCreate(
-		WDF_NO_OBJECT_ATTRIBUTES,
+		&objectAttributes,
 		&SpbContext->SpbLock);
 
 	if (!NT_SUCCESS(status))

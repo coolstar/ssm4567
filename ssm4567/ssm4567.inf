@@ -16,7 +16,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Media
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = CoolStar
-DriverVer   = 2/23/2022,1.0.0
+DriverVer   = 12/12/2026,1.0.2.7
 CatalogFile = ssm4567.cat
 PnpLockdown=1
 
@@ -56,6 +56,12 @@ ssm4567.sys
 ;-------------- Service installation
 [Ssm4567_Device.NT.Services]
 AddService = ssm4567,%SPSVCINST_ASSOCSERVICE%, Ssm4567_Service_Inst
+
+[Ssm4567_Device.NT.Wdf]
+KmdfService = ssm4567, Ssm4567_Wdf
+
+[Ssm4567_Wdf]
+KmdfLibraryVersion = 1.31
 
 ; -------------- ssm4567 driver install sections
 [Ssm4567_Service_Inst]
